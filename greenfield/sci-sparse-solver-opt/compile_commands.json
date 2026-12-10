@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "command": "/usr/bin/g++ -std=c++17 -O3 -Wall -Wextra -c solver_cg.cpp -o solver_cg.o",
+    "file": "solver_cg.cpp"
+  }
+]

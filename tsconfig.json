@@ -1,0 +1,9 @@
+{
+  "extends": "../dsh-workbench/tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "include": ["src", "scripts"]
+}

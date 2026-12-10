@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "explore-string-search",
+      "title": "String search",
+      "domain": "algorithms",
+      "hardware": "CPU",
+      "baseDir": "explore/explore-string-search",
+      "editablePaths": ["src/"],
+      "immutablePaths": ["bench/", "include/", "Makefile", "bench.sh"],
+      "stage1Goal": "Optimize string search on the Stage 1 workload while passing its correctness checks.",
+      "stage2Shift": "Use the Stage 2 search workload, metric and correctness checks described in README.md.",
+      "referencesFile": "REFERENCES.md",
+      "verifyCommand": "./bench.sh --stage <stage>"
+    },
+    {
+      "id": "explore-cuda-operator",
+      "title": "CUDA operator",
+      "domain": "gpu-computing",
+      "hardware": "CUDA GPU",
+      "baseDir": "explore/explore-cuda-operator",
+      "editablePaths": ["src/"],
+      "immutablePaths": ["bench/", "include/", "Makefile", "bench.sh"],
+      "stage1Goal": "Optimize the CUDA operator under the Stage 1 numerical and performance contract.",
+      "stage2Shift": "Use the Stage 2 operator workload and numerical acceptance criteria described in README.md.",
+      "referencesFile": "REFERENCES.md",
+      "verifyCommand": "./bench.sh --stage <stage>"
+    },
+    {
+      "id": "explore-mini-vcs",
+      "title": "Mini version control system",
+      "domain": "storage-systems",
+      "hardware": "CPU",
+      "baseDir": "explore/explore-mini-vcs",
+      "editablePaths": ["src/"],
+      "immutablePaths": ["bench/", "include/", "Makefile", "bench.sh"],
+      "stage1Goal": "Optimize the Stage 1 repository workload while preserving required version-control behavior.",
+      "stage2Shift": "Use the Stage 2 repository workload and storage constraints described in README.md.",
+      "referencesFile": "REFERENCES.md",
+      "verifyCommand": "./bench.sh --stage <stage>"
+    }
+  ]
+}

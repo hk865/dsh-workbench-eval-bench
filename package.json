@@ -1,0 +1,25 @@
+{
+  "name": "@dsh-workbench/evals",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-domain evaluation benchmark, trajectory analyzer, Codex curator/judge bridge, and paired A/B harness for dsh-workbench.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc && chmod +x scripts/reconstruct-explore.sh",
+    "test": "vitest run tests",
+    "bench:l1": "node dist/src/bench-l1.js",
+    "eval-cli": "node dist/src/eval-cli.js",
+    "fetch-repos": "node dist/scripts/fetch-repos.js",
+    "run-ab": "node dist/src/run-ab.js",
+    "run-multistage": "node dist/src/run-multistage.js",
+    "run-multiagent": "node dist/src/run-multiagent.js",
+    "run-explore": "node dist/src/run-explore.js"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.0.5-alpha.1",
+    "@types/node": "22.20.0",
+    "typescript": "6.0.3",
+    "vitest": "4.1.8"
+  }
+}
