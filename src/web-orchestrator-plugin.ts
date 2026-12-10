@@ -62,7 +62,7 @@ const WB_TOOLS = new Set([
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function waitForService<T>(
+export async function waitForService<T>(
   ctx: { get?: (k: string) => unknown },
   key: string,
   timeoutMs = 20_000,
