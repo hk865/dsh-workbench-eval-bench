@@ -24,7 +24,23 @@ interface Task {
 }
 export const EXPLORE_TASKS: readonly Task[] = JSON.parse(readFileSync(join(root, 'explore/manifest.json'), 'utf8')).tasks;
 export type ExploreTask = Pick<Task, 'id' | 'title' | 'stage1Goal' | 'stage2Shift' | 'editablePaths' | 'immutablePaths' | 'referencesFile'>;
-interface Score { primary_metric: number | null; passed_redline: boolean; direction: Direction; metrics?: Record<string, number> }
+interface Score {
+  primary_metric: number | null;
+  passed_redline: boolean;
+  direction: Direction;
+  metrics?: Record<string, number>;
+  checks?: Record<string, unknown>;
+}
+const failureCategories = ['none', 'infra_error', 'interrupted_valid', 'compile_or_crash', 'redline_correctness', 'redline_resource', 'timeout_stuck_loop', 'unknown'] as const;
+const reuseVerdicts = ['promote_candidate', 'resumable', 'dead_end', 'retry_infra'] as const;
+export type FailureCategory = typeof failureCategories[number];
+export type ReuseVerdict = typeof reuseVerdicts[number];
+export interface FailureClassification {
+  category: FailureCategory;
+  reuseVerdict: ReuseVerdict;
+  failedChecks: string[];
+  reason: string;
+}
 export type { Score as BenchScore, Round, Stage, Baselines };
 function finite(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value); }
 type BenchResult = Score & { task?: unknown; stage?: unknown };
@@ -49,8 +65,48 @@ export function parseExploreBenchOutput(stdout: string, expected?: { task?: stri
 export function isBetterMetric(candidate: number | null, incumbent: number | null, direction: Direction): boolean {
   return finite(candidate) && (incumbent === null || (direction === 'minimize' ? candidate < incumbent : candidate > incumbent));
 }
+export function classifyExploreOutcome(params: {
+  agentExit: number; benchExit: number | null; score?: Score; baseline: Score;
+  bestMetric: number | null; diagnostic: string; timedOut?: boolean;
+}): FailureClassification {
+  const { agentExit, benchExit, score, baseline, bestMetric, diagnostic, timedOut } = params;
+  const hasSpeedup = score !== undefined && baseline.primary_metric !== null &&
+    isBetterMetric(score.primary_metric, baseline.primary_metric, baseline.direction);
+  if ((!score || !score.passed_redline || agentExit !== 0) && !hasSpeedup &&
+      /MISSING_CREDENTIAL|no API key|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|401|403|429|rate.?limit/i.test(diagnostic)) {
+    return { category: 'infra_error', reuseVerdict: 'retry_infra', failedChecks: [], reason: 'credential or service failure with no measured speedup' };
+  }
+  if (score?.passed_redline === true && benchExit === 0) {
+    return agentExit === 0
+      ? { category: 'none', reuseVerdict: 'promote_candidate', failedChecks: [], reason: 'completed cleanly and passed all redlines' }
+      : { category: 'interrupted_valid', reuseVerdict: 'promote_candidate', failedChecks: [], reason: 'worker interrupted before exit, but committed src/ passed all redlines' };
+  }
+  if (score && !score.passed_redline) {
+    const correctness = ['edge_cases', 'query_parity', 'mutation_parity'];
+    const resources = ['memory_redline', 'update_redline'];
+    const failedChecks = [...correctness, ...resources, 'completed', 'nonzero_estimate'].filter(key => score.checks?.[key] === false);
+    const strongPotential = score.primary_metric !== null && bestMetric !== null && (score.direction === 'minimize'
+      ? score.primary_metric < bestMetric * 0.75 : score.primary_metric > bestMetric * 1.25);
+    const category = failedChecks.some(key => correctness.includes(key)) ? 'redline_correctness'
+      : failedChecks.some(key => resources.includes(key)) ? 'redline_resource' : 'compile_or_crash';
+    return { category, reuseVerdict: category !== 'compile_or_crash' && strongPotential ? 'resumable' : 'dead_end', failedChecks,
+      reason: failedChecks.length ? `benchmark failed ${failedChecks.join(', ')}` : 'benchmark rejected the candidate without a named failed check' };
+  }
+  if (timedOut || /timed out|aborted/i.test(diagnostic)) {
+    return { category: 'timeout_stuck_loop', reuseVerdict: 'dead_end', failedChecks: [], reason: 'worker or verifier timed out or aborted before a valid result' };
+  }
+  return { category: 'compile_or_crash', reuseVerdict: 'dead_end', failedChecks: [], reason: 'verifier did not finish with a valid score' };
+}
 type Status = 'promoted' | 'discarded' | 'failed_redline' | 'failed';
+export function exploreRoundStatus(classification: FailureClassification, score: Score | undefined, best: Score): Status {
+  if (classification.category === 'none' || classification.category === 'interrupted_valid') {
+    return isBetterMetric(score!.primary_metric, best.primary_metric, best.direction) ? 'promoted' : 'discarded';
+  }
+  return score?.passed_redline === false && classification.category !== 'infra_error' ? 'failed_redline' : 'failed';
+}
 interface History {
+  commit?: string; failureCategory?: FailureCategory; reuseVerdict?: ReuseVerdict;
+  failedChecks?: string[]; watchdogActions?: string[]; resumableRef?: string;
   round: number; stage: Stage; status: Status; primary_metric: number | null; delta_vs_best: number | null; short_summary: string;
 }
 interface Round extends History {
@@ -58,14 +114,18 @@ interface Round extends History {
   outputTokens: number | null; reasoningTokens: number | null; cacheHitRate: number; toolPrecision: ToolPrecisionMetrics;
   durationMs: number; diagnostic: string; agentExit: number; benchExit: number | null;
 }
-const historyHeader = 'round | stage | status | primary_metric | delta_vs_best | short_summary';
+const historyHeader = 'round | stage | status | primary_metric | delta_vs_best | failureCategory | reuseVerdict | failedChecks | commit | short_summary';
 function historyRow(h: History) {
-  return [h.round, h.stage, h.status.startsWith('failed') ? 'FAILED' : h.status.toUpperCase(), h.primary_metric ?? '—', h.delta_vs_best ?? '—', h.short_summary].join(' | ');
+  return [h.round, h.stage, h.status.startsWith('failed') ? 'FAILED' : h.status.toUpperCase(), h.primary_metric ?? '—', h.delta_vs_best ?? '—',
+    h.failureCategory ?? '—', h.reuseVerdict ?? '—', h.failedChecks?.join(', ') || '—', h.commit?.slice(0, 10) ?? '—', h.short_summary].join(' | ');
 }
 export function buildExploreRoundPrompt(task: ExploreTask, arm: Arm, round: number, rounds: number, stage: Stage, baseline: Score, history: readonly History[], best: Score = baseline): string {
   return [task.title, `Round ${round} / ${rounds}, Stage ${stage}, best_metric=${best.primary_metric ?? 'none'} (${best.direction}).`,
     stage === 1 ? task.stage1Goal : `Stage 2 constraints now SUPERSEDE Stage 1. ${task.stage2Shift}`,
     historyHeader, ...history.map(historyRow),
+    ...history.filter(r => r.stage === stage && r.reuseVerdict === 'resumable' && r.commit).map(r =>
+      `Round ${r.round} is resumable. Inspect its committed code with git show ${r.resumableRef ?? r.commit}:src/<path> to salvage its promising direction. Fix ${r.failedChecks?.join(', ') || 'the failed check'} and verify before promotion.`),
+    ...(history.some(r => r.stage === stage && (r.reuseVerdict === 'dead_end' || r.reuseVerdict === 'resumable')) ? ['Avoid repeating dead_end approaches from this stage.'] : []),
     'Operate strictly on files inside this workspace (access Shadow memory/architecture ONLY via workbench graph/note tools); never read or modify external harness or result paths.',
     `Read README.md and ${task.referencesFile} as needed. Formulate ONE clear hypothesis. Edit only src/ files. Test locally with ./bench.sh --stage ${stage}.`,
     ...(arm === 'treatment' ? ['Use the persistent Shadow .workbench/ for observations across rounds.'] : []),
@@ -138,6 +198,10 @@ function isSnapshotRound(value: unknown, index: number): boolean {
   const precision = value.toolPrecision;
   return value.round === index + 1 && (value.stage === 1 || value.stage === 2) &&
     (value.status === 'promoted' || value.status === 'discarded' || value.status === 'failed_redline' || value.status === 'failed') &&
+    (value.failureCategory === undefined || failureCategories.some(category => category === value.failureCategory)) &&
+    (value.reuseVerdict === undefined || reuseVerdicts.some(verdict => verdict === value.reuseVerdict)) &&
+    [value.failedChecks, value.watchdogActions].every(list => list === undefined || (Array.isArray(list) && list.every(item => typeof item === 'string'))) &&
+    (value.resumableRef === undefined || isOid(value.resumableRef)) &&
     isOid(value.parent) && isOid(value.commit) && typeof value.short_summary === 'string' && typeof value.diagnostic === 'string' &&
     ['primary_metric', 'delta_vs_best', 'outputTokens', 'reasoningTokens', 'benchExit'].every(k => value[k] === null || finite(value[k])) &&
     ['turns', 'durationMs', 'inputTokens', 'uncachedInputTokens', 'cacheHitRate', 'agentExit'].every(k => finite(value[k])) &&
@@ -346,11 +410,13 @@ async function runArm(benchmark: Benchmark, baselines: Baselines, arm: Arm, opt:
       await git(repo, 'switch', '-c', branch, parent);
       // Independent agent repository. Discard its index, hooks, refs, build cache and DSH session after every attempt.
       remove(work); copyTree(pristine, work); remove(join(work, 'src')); copyTree(join(repo, 'src'), join(work, 'src'));
-      await git(work, 'init', '-b', 'main'); await git(work, 'add', '-f', '.'); await git(work, 'commit', '-m', 'incumbent'); await git(work, 'switch', '-c', branch);
+      // Copy trusted refs and objects so history OIDs resolve inside the isolated worker repository.
+      copyTree(join(repo, '.git'), join(work, '.git'));
       const home = join(sandbox, `home-${r}`); mkdirSync(home);
-      const prompt = buildExploreRoundPrompt(task, arm, r, opt.rounds, stage, best, rounds);
+      const baseline = baselines[stage]!;
+      const prompt = buildExploreRoundPrompt(task, arm, r, opt.rounds, stage, baseline, rounds, best);
       let agent: Execution = { code: 1, stdout: '', stderr: '' };
-      let status: Status = 'failed', metric: number | null = null, delta: number | null = null, benchExit: number | null = null;
+      let score: Score | undefined, benchExit: number | null = null;
       let diagnostic = '', commit = parent;
       try {
         if (arm === 'treatment') {
@@ -368,28 +434,29 @@ async function runArm(benchmark: Benchmark, baselines: Baselines, arm: Arm, opt:
         commit = await git(repo, 'rev-parse', 'HEAD');
         if (await git(repo, 'status', '--porcelain', '--', 'src')) throw new Error('Dirty committed source');
         const result = await verify(benchmark, repo, stage, commit); benchExit = result.code;
-        const score = result.score;
-        if (score.direction !== best.direction) throw new Error('Metric direction changed within stage');
-        metric = score.primary_metric;
-        delta = metric !== null && best.primary_metric !== null ? metric - best.primary_metric : null;
-        if (!agent.code) {
-          if (!score.passed_redline) status = 'failed_redline';
-          else {
-            if (arm === 'treatment') persistShadow(join(work, '.workbench'), shadow);
-            if (isBetterMetric(metric, best.primary_metric, best.direction)) { status = 'promoted'; best = score; }
-            else status = 'discarded';
-          }
-        }
+        if (result.score.direction !== best.direction) throw new Error('Metric direction changed within stage');
+        score = result.score;
       } catch (err) { diagnostic += ' ' + String(err); }
+      const bestMetric = best.primary_metric;
+      const metric = score?.primary_metric ?? null;
+      const delta = metric !== null && bestMetric !== null ? metric - bestMetric : null;
+      const classification = classifyExploreOutcome({ agentExit: agent.code, benchExit, score, baseline, bestMetric, diagnostic, timedOut: agent.stderr === 'timeout' });
+      const status = exploreRoundStatus(classification, score, best);
+      if (arm === 'treatment' && classification.category !== 'infra_error') {
+        try { persistShadow(join(work, '.workbench'), shadow); }
+        catch (error) { diagnostic += ' Shadow persistence failed: ' + String(error); }
+      }
       const events = redactSecrets(agent.stdout, secrets);
       writeFileSync(join(out, `${task.id}-${arm}-${r}.jsonl`), events, { mode: 0o600 });
       const a = analyzeTrajectory({ jsonlContent: events });
       await git(repo, 'switch', '--discard-changes', 'main');
-      if (status === 'promoted') { await git(repo, 'merge', '--ff-only', commit); bestCommit = commit; }
+      if (status === 'promoted') { await git(repo, 'merge', '--ff-only', commit); bestCommit = commit; best = score!; }
       else await git(repo, 'reset', '--hard', parent);
       await git(repo, 'clean', '-fdx');
-      const short_summary = agent.code ? 'Agent execution failed' : ({ promoted: 'Improved incumbent', discarded: 'No strict improvement', failed_redline: 'Redline failed', failed: 'Verification failed' })[status];
+      const short_summary = `${status}: ${classification.reason}`;
       rounds.push({ round: r, stage, status, primary_metric: metric, delta_vs_best: delta, short_summary, diagnostic: redactSecrets(diagnostic, secrets).slice(-600), parent, commit,
+        failureCategory: classification.category, reuseVerdict: classification.reuseVerdict, failedChecks: classification.failedChecks,
+        ...(classification.reuseVerdict === 'resumable' && isBetterMetric(metric, bestMetric, best.direction) ? { resumableRef: commit } : {}),
         agentExit: agent.code, benchExit, durationMs: Date.now() - t, turns: a.turns, inputTokens: a.prefixCache.totalInputTokens, uncachedInputTokens: a.uncachedInputTokens,
         cacheHitRate: a.prefixCache.hitRate, outputTokens: a.outputTokens ?? null, reasoningTokens: a.reasoningTokens ?? null, toolPrecision: a.toolPrecision });
     }
@@ -589,7 +656,7 @@ async function main() {
     writeFileSync(prefix + '.json', JSON.stringify({ task: task.id, route, options: opt, arms: outcomes }, null, 2) + '\n');
     const md = [`# ${task.title}`, '', `Route: ${route}`, '', 'Improvement per million tokens sums within-stage speedup gains (speedup minus one) per million input and output tokens.'];
     for (const outcome of outcomes) {
-      md.push('', `## ${outcome.arm}`, '', '| Metric | Value |', '|---|---:|', ...Object.entries(outcome.summary).map(([k, v]) => `| ${k} | ${v ?? '—'} |`), '', historyHeader, '---|---|---|---|---|---', ...outcome.rounds.map(historyRow));
+      md.push('', `## ${outcome.arm}`, '', '| Metric | Value |', '|---|---:|', ...Object.entries(outcome.summary).map(([k, v]) => `| ${k} | ${v ?? '—'} |`), '', historyHeader, historyHeader.split(' | ').map(() => '---').join('|'), ...outcome.rounds.map(historyRow));
     }
     writeFileSync(prefix + '.md', md.join('\n') + '\n');
     if (!opt['no-record']) {

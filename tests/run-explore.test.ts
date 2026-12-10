@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { resolveEvalsRoot } from '../scripts/fetch-repos.js';
 import { pairedBootstrapCI } from '../src/eval-store.js';
-import { EXPLORE_TASKS, buildExploreRoundPrompt, buildExploreWebOverlayYaml, options, computeExploreArmSummary, isBetterMetric, parseExploreBenchOutput, sanitizeExploreMetrics, signExploreSnapshot, verifyExploreSnapshot } from '../src/run-explore.js';
+import { EXPLORE_TASKS, buildExploreRoundPrompt, buildExploreWebOverlayYaml, classifyExploreOutcome, exploreRoundStatus, options, computeExploreArmSummary, isBetterMetric, parseExploreBenchOutput, sanitizeExploreMetrics, signExploreSnapshot, verifyExploreSnapshot } from '../src/run-explore.js';
 
 const initial = { direction: 'minimize', passed_redline: true, primary_metric: 12 } as const;
 const json = JSON.stringify(initial);
@@ -35,6 +35,47 @@ describe('live Treatment options', () => {
   });
 });
 
+describe('explore failure classification', () => {
+  const base = { agentExit: 0, benchExit: 0, baseline: initial, bestMetric: 12, diagnostic: '' };
+  it('retries infrastructure failures without speedup, even when the worker timed out', () => {
+    for (const diagnostic of ['MISSING_CREDENTIAL', 'no API key', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', '401', '403', '429', 'rate-limit']) {
+      expect(classifyExploreOutcome({ ...base, agentExit: 1, benchExit: null, diagnostic, timedOut: true })).toMatchObject({ category: 'infra_error', reuseVerdict: 'retry_infra', failedChecks: [] });
+    }
+  });
+  it('settles passing commits on metric even if the worker was interrupted', () => {
+    const score = { ...initial, primary_metric: 1 };
+    const clean = classifyExploreOutcome({ ...base, score });
+    expect(clean).toMatchObject({ category: 'none', reuseVerdict: 'promote_candidate', failedChecks: [] });
+    const interrupted = classifyExploreOutcome({ ...base, agentExit: 1, timedOut: true, diagnostic: '429', score });
+    expect(interrupted).toMatchObject({ category: 'interrupted_valid', reuseVerdict: 'promote_candidate', failedChecks: [] });
+    expect(exploreRoundStatus(interrupted, score, initial)).toBe('promoted');
+    const tied = classifyExploreOutcome({ ...base, agentExit: 1, timedOut: true, score: initial });
+    expect(exploreRoundStatus(tied, initial, initial)).toBe('discarded');
+  });
+  it('prioritizes correctness, retains all failed checks and uses a strict speed threshold', () => {
+    const score = { ...initial, passed_redline: false, checks: { edge_cases: false, query_parity: true, memory_redline: false, completed: false, other: false } };
+    for (const [primary_metric, reuseVerdict] of [[8, 'resumable'], [9, 'dead_end']] as const) {
+      expect(classifyExploreOutcome({ ...base, benchExit: 1, score: { ...score, primary_metric } })).toMatchObject({
+        category: 'redline_correctness', reuseVerdict, failedChecks: ['edge_cases', 'memory_redline', 'completed'] });
+    }
+  });
+  it('evaluates resource failures against the maximizing incumbent', () => {
+    const baseline = { ...initial, direction: 'maximize' } as const;
+    const score = { ...baseline, passed_redline: false, checks: { update_redline: false } };
+    for (const [primary_metric, reuseVerdict] of [[16, 'resumable'], [15, 'dead_end'], [null, 'dead_end']] as const) {
+      expect(classifyExploreOutcome({ ...base, baseline, score: { ...score, primary_metric } })).toMatchObject({ category: 'redline_resource', reuseVerdict, failedChecks: ['update_redline'] });
+    }
+  });
+  it('distinguishes unusable scores and crashes from timeouts', () => {
+    const crash = { category: 'compile_or_crash', reuseVerdict: 'dead_end' };
+    expect(classifyExploreOutcome({ ...base, benchExit: 1 })).toMatchObject({ ...crash, failedChecks: [] });
+    expect(classifyExploreOutcome({ ...base, benchExit: 1, score: initial })).toMatchObject(crash);
+    expect(classifyExploreOutcome({ ...base, timedOut: true, score: { ...initial, passed_redline: false, checks: { nonzero_estimate: false } } })).toMatchObject({ ...crash, failedChecks: ['nonzero_estimate'] });
+    for (const params of [{ timedOut: true }, { diagnostic: 'Worker timed out' }, { diagnostic: 'aborted' }]) {
+      expect(classifyExploreOutcome({ ...base, benchExit: null, ...params })).toMatchObject({ category: 'timeout_stuck_loop', reuseVerdict: 'dead_end', failedChecks: [] });
+    }
+  });
+});
 describe('exploration score', () => {
   it('reads only the final nonblank line', () => {
     expect(parseExploreBenchOutput(json)).toEqual(initial);
@@ -72,6 +113,15 @@ it('authenticates explore snapshots and validates the signed schema', () => {
   const signature = signExploreSnapshot(payload, key);
   const signed = JSON.stringify({ ...payload, signature }, null, 2);
   expect(verifyExploreSnapshot(signed, key)).toEqual(payload);
+  const details = { failureCategory: 'interrupted_valid', reuseVerdict: 'promote_candidate', failedChecks: [], watchdogActions: ['steer:wrap_up'] };
+  const withDetails = (fields: Record<string, unknown>) => {
+    const updated = { ...payload, rounds: [{ ...rounds[0], ...fields }] };
+    return JSON.stringify({ ...updated, signature: signExploreSnapshot(updated, key) });
+  };
+  expect(verifyExploreSnapshot(withDetails(details), key)).toMatchObject({ rounds: [details] });
+  for (const bad of [{ failureCategory: 'typo' }, { reuseVerdict: 'keep' }, { failedChecks: [false] }, { watchdogActions: 'abort' }]) {
+    expect(() => verifyExploreSnapshot(withDetails(bad), key)).toThrow(/schema/);
+  }
   expect(() => verifyExploreSnapshot(JSON.stringify(payload), key)).toThrow(/signature/);
   expect(() => verifyExploreSnapshot(JSON.stringify({ ...payload, completed: false, signature }), key)).toThrow(/signature/);
   expect(() => verifyExploreSnapshot(signed, 'cd'.repeat(32))).toThrow(/signature/);
@@ -110,6 +160,13 @@ it('scopes the active contract and carries objective history', () => {
   expect(first).toContain(task.stage1Goal); expect(first).not.toMatch(/SUPERSEDE|\.workbench/);
   const next = buildExploreRoundPrompt(task, 'treatment', 6, 10, 2, initial, [row]);
   for (const part of ['Round 6 / 10', 'SUPERSEDE Stage 1', task.stage2Shift, '.workbench/', 'delta_vs_best', '1 | 1 | PROMOTED | 6 | -6', './bench.sh --stage 2']) expect(next).toContain(part);
+});
+it('offers committed resumable code only within its stage', () => {
+  const commit = 'abcd'.repeat(10);
+  const history = [{ ...row, commit, status: 'failed_redline', failureCategory: 'redline_correctness', reuseVerdict: 'resumable', failedChecks: ['edge_cases'], resumableRef: commit } satisfies Parameters<typeof buildExploreRoundPrompt>[6][number]];
+  const prompt = (stage: 1 | 2) => buildExploreRoundPrompt(EXPLORE_TASKS[0]!, 'treatment', 2, 4, stage, initial, history);
+  for (const part of [commit.slice(0, 10), 'redline_correctness', 'resumable', 'edge_cases', `git show ${commit}:src/`, 'dead_end']) expect(prompt(1)).toContain(part);
+  expect(prompt(2)).not.toContain('git show');
 });
 it('resolves each registered repository and verifier', () => {
   expect(EXPLORE_TASKS.map(t => t.id).sort()).toEqual(['explore-cuda-operator', 'explore-mini-vcs', 'explore-string-search']);

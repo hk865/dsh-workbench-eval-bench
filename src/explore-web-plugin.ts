@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { analyzeTrajectory } from './trajectory-analyzer.js';
 import { redactSecrets } from './route-selector.js';
 import { waitForService } from './web-orchestrator-plugin.js';
-import { buildExploreRoundPrompt, computeExploreArmSummary, git, isBetterMetric, parseExploreBenchOutput, restoreExploreInputs, sanitizeExploreMetrics, signExploreSnapshot, strippedEnvironment, verify,
+import { buildExploreRoundPrompt, classifyExploreOutcome, computeExploreArmSummary, exploreRoundStatus, git, isBetterMetric, parseExploreBenchOutput, restoreExploreInputs, sanitizeExploreMetrics, signExploreSnapshot, strippedEnvironment, verify,
   type Baselines, type BenchScore, type ExploreTask, type Round, type Stage } from './run-explore.js';
 
 export const name = 'dsh-eval-explore-web-driver';
@@ -75,6 +75,11 @@ async function bounded<T>(work: Promise<T>, ms: number, message: string) {
 async function runWorker(ctx: any, controller: any, agents: any, sessionId: string, cwd: string, text: string, timeout: number) {
   let turns = 0, uncachedInputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0;
   let outputTokens: number | null = null, reasoningTokens: number | null = null;
+  const startedAt = Date.now();
+  let lastActivityAt = startedAt, toolCallsCount = 0, errorStreak = 0;
+  let wrapUpSent = false, wrapUpAt = 0, timedOut = false;
+  const watchdogActions: string[] = [];
+  const abort = new AbortController();
   let diagnostic = '', finalText = '';
   const tools: string[] = [];
   let finish!: () => void;
@@ -82,6 +87,9 @@ async function runWorker(ctx: any, controller: any, agents: any, sessionId: stri
   const off = ctx.on('session/event', (session: any, event: any) => {
     if (session?.id !== sessionId) return;
     const data = event.data ?? {};
+    if (event.type === 'tool/call' || event.type === 'tool/result' || event.type === 'assistant/message') lastActivityAt = Date.now();
+    if (event.type === 'tool/call') toolCallsCount++;
+    if (event.type === 'tool/result') errorStreak = (data.message?.isError ?? data.isError) === true ? errorStreak + 1 : 0;
     if (event.type === 'tool/call' && tools.length < 5000) {
       tools.push(JSON.stringify({ type: event.type, data: { name: data.name, arguments: data.arguments, turn: data.turn, callId: data.callId } }));
     } else if (event.type === 'tool/result' && tools.length < 5000) {
@@ -106,11 +114,10 @@ async function runWorker(ctx: any, controller: any, agents: any, sessionId: stri
       if (message) finalText = message;
     } else if (event.type === 'turn/end') {
       turns++;
-      if (data.reason?.kind !== 'completed') diagnostic = String(data.reason?.error?.message ?? data.reason?.kind ?? 'Unknown turn outcome');
+      if (!abort.signal.aborted && data.reason?.kind !== 'completed') diagnostic = String(data.reason?.error?.message ?? data.reason?.kind ?? 'Unknown turn outcome');
       finish();
     }
   });
-  const abort = new AbortController();
   const findAgent = () => agents.list().find((a: any) => a.id === sessionId || a.session?.id === sessionId);
   async function work() {
     await controller.create({ cwd, sessionId });
@@ -120,10 +127,28 @@ async function runWorker(ctx: any, controller: any, agents: any, sessionId: stri
     const agent = findAgent();
     if (agent) await agent.whenIdle();
   }
+  let stopStagnant!: (reason: Error) => void;
+  const stagnant = new Promise<never>((_, reject) => { stopStagnant = reject; });
+  const watchdog = setInterval(() => {
+    if (abort.signal.aborted) return;
+    const now = Date.now(), elapsed = now - startedAt, idleMs = now - lastActivityAt;
+    if (!wrapUpSent && (elapsed >= Math.max(30_000, timeout - 90_000) || errorStreak >= 8)) {
+      wrapUpSent = true;
+      wrapUpAt = now;
+      watchdogActions.push('steer:wrap_up');
+      void Promise.resolve().then(() => controller.prompt({ requestId: 'wd_' + randomUUID(), sessionId, mode: 'steer',
+        content: [{ type: 'text', text: '[Scribe 巡检] 当前进度已接近本轮时间预算（或连续多次报错），请停止开启新思路：立刻核对并保留当前最佳可编译通过的 src/ 实现，跑一次最小验证后立即结束本轮输出总结，不要继续微调。' }] }, abort.signal)).catch(() => {});
+    }
+    if (wrapUpSent && idleMs >= 120_000 && now - wrapUpAt >= 120_000) {
+      watchdogActions.push('abort:stagnant');
+      stopStagnant(new Error(`Worker aborted after two minutes of silence following steer (${toolCallsCount} tool calls)`));
+    }
+  }, Math.min(30_000, Math.max(5_000, Math.floor(timeout / 10))));
   try {
-    await bounded(work(), timeout, 'Worker timed out');
+    await bounded(Promise.race([work(), stagnant]), timeout, 'Worker timed out');
   } catch (error) {
-    diagnostic = String(error);
+    timedOut = (error instanceof Error && error.message === 'Worker timed out') || watchdogActions.includes('abort:stagnant');
+    diagnostic = [diagnostic, String(error)].filter(Boolean).join(' ');
     abort.abort();
     try {
       await bounded(Promise.resolve(controller.cancel({ sessionId })), 5000, 'Worker cancellation timed out');
@@ -132,11 +157,15 @@ async function runWorker(ctx: any, controller: any, agents: any, sessionId: stri
       const agent = findAgent();
       if (agent) await bounded(agent.whenIdle(), 5000, 'Worker still active after cancellation');
     } catch (idleError) { diagnostic += ' ' + String(idleError); }
-  } finally { if (typeof off === 'function') off(); }
+  } finally {
+    clearInterval(watchdog);
+    finish();
+    if (typeof off === 'function') off();
+  }
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   return { turns, inputTokens, uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningTokens,
     cacheHitRate: inputTokens ? cacheReadTokens / inputTokens : 0, toolPrecision: analyzeTrajectory({ jsonlContent: tools.join('\n') }).toolPrecision,
-    diagnostic, finalText, agentExit: diagnostic ? 1 : 0 };
+    diagnostic, finalText, watchdogActions, timedOut, agentExit: diagnostic ? 1 : 0 };
 }
 
 async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[], hmacSecret: string) {
@@ -153,7 +182,8 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
     throw new Error('Expected a clean baseline checkout on main');
   }
   const baselineCommit = await git(repoRoot, 'rev-parse', 'HEAD');
-  let bestCommit = baselineCommit, bestNodeId: string | undefined, epicId = '';
+  let bestCommit = baselineCommit, epicId = '';
+  let prevNodeId: string | null = null;
   let incumbent = baselines[1], stage2Incumbent: BenchScore | null = null;
   const env = strippedEnvironment();
   const benchmark = { task, pristine: cfg.pristineDir, timeout: cfg.benchTimeoutMs, env, secrets, populatePristine: capturePristine(cfg.pristineDir) };
@@ -176,7 +206,7 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
     }
     const bestMetric = incumbent.passed_redline ? incumbent.primary_metric : null;
     const node = { id: nodeId, title: `Round ${r} (Stage ${stage})`, description: stage === 1 ? task.stage1Goal : task.stage2Shift,
-      baseRef: parent, dependsOn: bestNodeId ? [bestNodeId] : [], mergePolicy: 'keep_branch', claimPaths: ['src'], lineRef: branch };
+      baseRef: parent, dependsOn: prevNodeId ? [prevNodeId] : [], mergePolicy: 'keep_branch', claimPaths: ['src'], lineRef: branch };
     if (r === 1) {
       epicId = roles.createEpic({ repoKey: repoRoot, title: '[Explore] ' + task.id, objective: task.stage1Goal,
         nodes: [node], baseCommitOid: baselineCommit, mode: 'execute' }).id;
@@ -193,12 +223,12 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
       roles.dispatcher.emitEvent({ type: 'node_dispatched', epicId, nodeId, run });
       log(`${node.title} started (${sessionId}, parent ${parent.slice(0, 10)})`);
       const prompt = buildExploreRoundPrompt(task, 'treatment', r, cfg.rounds, stage, baseline, rounds, { ...incumbent, primary_metric: bestMetric });
-      const { finalText, diagnostic: workerError, ...usage } = await runWorker(ctx, controller, agents, sessionId, repoRoot, prompt, cfg.roundTimeoutMs);
+      const { finalText, diagnostic: workerError, timedOut, watchdogActions, ...usage } = await runWorker(ctx, controller, agents, sessionId, repoRoot, prompt, cfg.roundTimeoutMs);
       if (await git(repoRoot, 'branch', '--show-current') !== branch || await git(repoRoot, 'rev-parse', 'main') !== parent) {
         throw new Error('Worker changed the exploration branch or incumbent ref');
       }
       let diagnostic = workerError, score: BenchScore | undefined, benchExit: number | null = null;
-      let status: Round['status'] = 'failed', commit = parent;
+      let commit = parent;
       try {
         restoreExploreInputs(benchmark, repoRoot);
         await git(repoRoot, 'reset', '--mixed', parent);
@@ -210,29 +240,43 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
         benchExit = result.code;
         if (result.score.direction !== baseline.direction) throw new Error('Metric direction changed within stage');
         score = result.score;
-        if (!usage.agentExit) {
-          status = !score.passed_redline ? 'failed_redline' : isBetterMetric(score.primary_metric, bestMetric, score.direction) ? 'promoted' : 'discarded';
-        }
       } catch (error) { diagnostic = [diagnostic, String(error)].filter(Boolean).join(' '); }
+      const classification = classifyExploreOutcome({ agentExit: usage.agentExit, benchExit, score, baseline, bestMetric, diagnostic, timedOut });
+      const status = exploreRoundStatus(classification, score, { ...incumbent, primary_metric: bestMetric });
       await git(repoRoot, 'switch', '--discard-changes', 'main');
       await git(repoRoot, 'reset', '--hard', parent);
       if (status === 'promoted') {
         await git(repoRoot, 'merge', '--ff-only', commit);
         bestCommit = commit;
-        bestNodeId = nodeId;
         incumbent = score!;
       }
       await git(repoRoot, 'clean', '-fdx', '-e', '.workbench/');
       const metric = score?.primary_metric ?? null;
-      const summary = redactSecrets(status + (finalText ? ': ' + finalText.replace(/\s+/g, ' ') : ''), secrets).slice(0, 400);
+      const { category: failureCategory, reuseVerdict, failedChecks, reason } = classification;
+      const resumableRef = reuseVerdict === 'resumable' && isBetterMetric(metric, bestMetric, baseline.direction) ? commit : undefined;
+      const details = { failureCategory, reuseVerdict, failedChecks, watchdogActions, ...(resumableRef ? { resumableRef } : {}) };
+      const summary = redactSecrets(`${status} ${JSON.stringify(details)} ${reason}. ${finalText.replace(/\s+/g, ' ')}`.trim(), secrets).slice(0, 400);
       const outcome = status === 'promoted' || status === 'discarded' ? 'passed' : 'failed';
       roles.epics.recordNodeAttemptFinish(epicId, nodeId, run.runId, { outcome, commitOid: commit, worktreeMerged: status === 'promoted',
         metrics: sanitizeExploreMetrics(score?.metrics ?? (metric === null ? {} : { primary_metric: metric })), summary });
       settled = true;
       roles.dispatcher.emitEvent({ type: 'node_settled', epicId, nodeId, runId: run.runId, outcome });
-      rounds.push({ round: r, stage, parent, commit, status, primary_metric: metric,
+      rounds.push({ round: r, stage, parent, commit, status, primary_metric: metric, ...details,
         delta_vs_best: metric !== null && bestMetric !== null ? metric - bestMetric : null, short_summary: summary,
         durationMs: Date.now() - t, diagnostic: redactSecrets(diagnostic, secrets).slice(-600), benchExit, ...usage });
+      prevNodeId = nodeId;
+      if (failureCategory !== 'infra_error') {
+        try {
+          const workbenchGraph = ctx.get?.('workbenchGraph');
+          if (workbenchGraph) await bounded(Promise.resolve(workbenchGraph.recordNote(repoRoot, {
+            anchor: 'file:src', kind: status === 'promoted' ? 'decision' : 'pitfall',
+            topic: `Explore Round ${r} (Stage ${stage}): ${status} [${failureCategory}]`,
+            conclusion: `${status} (metric=${metric ?? 'none'}, verdict=${reuseVerdict}): ${reason}`,
+            body: `Candidate ${branch} at ${commit}, based on ${parent}.\n${summary}`,
+            basisPaths: [], trustState: 'observed', actorRole: 'scribe', updatedBy: 'scribe',
+          })), 5000, 'Scribe note timed out');
+        } catch (error) { log('Scribe note skipped: ' + redactSecrets(String(error), secrets)); }
+      }
       log(`${node.title} ${status} metric=${metric ?? 'none'}`);
     } catch (error) {
       failureSummary = redactSecrets(String(error), secrets).slice(0, 400);
