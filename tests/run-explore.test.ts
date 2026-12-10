@@ -28,8 +28,8 @@ describe('live Treatment options', () => {
     const path = '/tmp/build #1/explore: driver.js';
     // The overlay uses the JSON subset of YAML 1.2.
     expect(JSON.parse(buildExploreWebOverlayYaml(path))).toEqual([
-      { id: 'dsh-workbench-graph', config: { knowledgeMode: 'auto' } },
-      { id: 'dsh-workbench-roles-epic', config: { knowledgeMode: 'auto' } },
+      { id: 'dsh-workbench-graph', config: { knowledgeMode: 'shadow' } },
+      { id: 'dsh-workbench-roles-epic', config: { knowledgeMode: 'shadow' } },
       { insert: [{ id: 'dsh-eval-explore-web-driver', name: path, disabled: false }] },
     ]);
   });

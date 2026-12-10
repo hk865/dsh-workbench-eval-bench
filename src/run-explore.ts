@@ -66,6 +66,7 @@ export function buildExploreRoundPrompt(task: ExploreTask, arm: Arm, round: numb
   return [task.title, `Round ${round} / ${rounds}, Stage ${stage}, best_metric=${best.primary_metric ?? 'none'} (${best.direction}).`,
     stage === 1 ? task.stage1Goal : `Stage 2 constraints now SUPERSEDE Stage 1. ${task.stage2Shift}`,
     historyHeader, ...history.map(historyRow),
+    'Operate strictly on files inside this workspace (access Shadow memory/architecture ONLY via workbench graph/note tools); never read or modify external harness or result paths.',
     `Read README.md and ${task.referencesFile} as needed. Formulate ONE clear hypothesis. Edit only src/ files. Test locally with ./bench.sh --stage ${stage}.`,
     ...(arm === 'treatment' ? ['Use the persistent Shadow .workbench/ for observations across rounds.'] : []),
     'Summarize your hypothesis and observed result in at most 5 lines.'].join('\n');
@@ -208,7 +209,7 @@ const providerKeyNames = ['OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'OLLAMA_API_KEY'
 export function strippedEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const name of Object.keys(env)) {
-    if (providerKeyNames.includes(name) || /(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(name) || name === 'DSH_EXPLORE_HMAC' || name === 'DSH_EXPLORE_WEB_CONFIG') delete env[name];
+    if (providerKeyNames.includes(name) || /(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(name) || name === 'DSH_EXPLORE_HMAC' || name === 'DSH_EXPLORE_WEB_CONFIG' || name.startsWith('DSH_WORKBENCH_')) delete env[name];
   }
   return env;
 }
@@ -405,8 +406,8 @@ async function initExploreRepo(pristine: string, repo: string) {
 
 export function buildExploreWebOverlayYaml(pluginJsPath: string): string {
   return JSON.stringify([
-    { id: 'dsh-workbench-graph', config: { knowledgeMode: 'auto' } },
-    { id: 'dsh-workbench-roles-epic', config: { knowledgeMode: 'auto' } },
+    { id: 'dsh-workbench-graph', config: { knowledgeMode: 'shadow' } },
+    { id: 'dsh-workbench-roles-epic', config: { knowledgeMode: 'shadow' } },
     { insert: [{ id: 'dsh-eval-explore-web-driver', name: pluginJsPath, disabled: false }] },
   ], null, 2) + '\n';
 }
