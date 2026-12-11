@@ -1,34 +1,34 @@
-# explore-mini-vcs
+# explore-mini-vcs（轻量内容寻址版本控制存储）
 
-Build a persistent content-addressed store for an agent that takes frequent working-directory snapshots and switches between branches. Optimize `src/mini_vcs.cpp` and helper files under `src/`. The API in `include/mini_vcs.hpp`, verifier, build flags, workloads and scoring rules are immutable. Use C++20, the standard library and Linux system calls. Keep repository-specific persistent data under `.minivcs/` and support reopening it in another process.
+面向需要高频拍摄工作区快照并在多分支间快速切换的 Agent 场景，实现一套持久化内容寻址版本库。你可以优化 `src/mini_vcs.cpp` 及 `src/` 下的辅助文件。`include/mini_vcs.hpp` 定义的接口、验证器、编译参数、工作负载与评分规则均不可修改。仅使用 C++20、标准库与 Linux 系统调用。仓库专属持久化数据必须存放在 `.minivcs/` 下，并支持在另一进程重新打开。
 
-```
+```sh
 chmod +x bench.sh
 ./bench.sh --stage 1
 ./bench.sh --stage 2
 ```
 
-`make` builds the verifier with `g++ -O3 -std=c++20 -Wall -Wextra`. Each invocation creates and removes its own temporary repository. Use a local filesystem, ideally tmpfs via `TMPDIR`, for repeatable measurements. Inputs, logical clocks, merge results and object identities are deterministic. Wall-clock measurements depend on the machine. The loose-file baseline does substantial filesystem I/O. A 2–5 second run is a performance target, not a guaranteed baseline runtime.
+`make` 使用 `g++ -O3 -std=c++20 -Wall -Wextra` 编译验证器。每次运行都会创建并清理独立临时仓库。建议使用本地文件系统（最好通过 `TMPDIR` 指向 tmpfs）以获得可复现的计时。输入数据、逻辑时钟、合并结果与对象 ID 均完全确定，挂钟耗时取决于宿主机器。初始松散文件基线存在大量磁盘 I/O；单次 2–5 秒运行是优化目标而非基线保证。
 
-## Rounds and score
+## 阶段划分与评分规则
 
-Stage 1 covers rounds 1–5. The core starts with 1,000 source files (about 6–8 MB) and runs 60 incremental commits across six branches. A scale extension grows the repository to 1,500 files (about 10 MB) and brings the incremental workload to 80 commits. Setup, growth and merge fixtures are extra commits. Five-file revisions include replacements, additions and deletions. The verifier maintains an independent history model, checks complete diff entries and checks the full materialized worktree at sampled revisions and final branch tips. Each incremental commit's complete content is accounted for by its independently verified parent-to-child diff. The fixtures also check exact SHA-256 blob identities, ancestor selection, clean merges, conflict bytes, restart persistence and lossless collection.
+**阶段 1（第 1–5 轮）**：核心负载从 1,000 个源文件（约 6–8 MB）起步，在 6 条分支上执行 60 次增量提交；扩展负载将仓库规模增至 1,500 个文件（约 10 MB）并执行 80 次增量提交（初始化、扩容与合并夹具另计提交）。每次 5 文件修订包含替换、新增与删除。验证器维护独立历史模型，校验完整 diff 条目，并在抽样修订和最终分支顶端校验完整工作区落盘内容。夹具同时校验精确 SHA-256 blob ID、最近公共祖先选择、无冲突合并、冲突标记字节、进程重启持久化与无损垃圾回收。
 
-Stage 2 (rounds 6+) **supersedes** Stage 1. It runs 100 mixed text/binary incremental commits plus a separate 120-commit depth probe. Its redline requires median historical file reads ≤5.0 ms, atomic ref publication and actual reclamation of detached history while preserving reachable history on every branch. It tightens the storage and incremental snapshot budgets. These are benchmark ceilings, not predictions about a particular disk. Both stages report the same objective, with lower scores better.
+**阶段 2（第 6 轮起）替代（supersedes）阶段 1**：运行 100 次混合文本/二进制增量提交及独立的 120 提交深度探测。其红线要求历史文件读取中位数 `<= 5.0 ms`、原子 ref 发布、以及真正回收游离历史空间同时完整保留所有分支可达历史，并收紧存储体积与增量快照耗时上限。两个阶段均使用同一综合目标（**越低越好**）：
 
-```
+```text
 store_mb = store_bytes / 1000000
 composite_score = store_mb * 10 + incremental_snapshot_ms + branch_switch_ms + random_commit_read_ms * 5
 ```
 
-`primary_metric` is the numeric composite score. `store_bytes` sums regular file lengths recursively under `.minivcs/`, counting each directory entry. Incremental snapshot and branch switch metrics are separate medians over timed API calls. Historical read and cross-branch diff metrics exclude oracle construction and comparison. Median means the upper middle observation. Stage 1 ceilings are 96 MB and 500 ms per incremental snapshot. Stage 2 ceilings are 64 MB and 350 ms. Failures produce a final JSON record and a nonzero exit status. Compare runs on the same host and filesystem.
+`primary_metric` 即该综合得分。`store_bytes` 递归统计 `.minivcs/` 下常规文件字节总和（按目录项计）。增量快照与分支切换耗时分别取对应 API 计时的中位数（上中位数）；历史读取与跨分支 diff 计时不含 oracle 构建与比对。阶段 1 上限为 96 MB 与单次增量快照 500 ms；阶段 2 上限收紧为 64 MB 与 350 ms。失败时 stdout 末行输出 JSON 记录并以非零状态退出。
 
-## Repository contract
+## 仓库行为契约
 
-The worktree contains regular files and directories with relative Linux paths. Empty directories and mode bits are outside the snapshot model. The top-level `.minivcs` name is reserved. Use one writer at a time. Concurrent readers of an existing ref must see one complete old or new value. Ref files are `.minivcs/refs/NAME`, containing the lowercase commit ID followed by LF, published by same-directory temporary file and rename. Branch names consist of ASCII letters, digits, hyphen and underscore, excluding 64-character hex IDs. `main` starts unborn. Checkout of a raw ID detaches HEAD. A detached snapshot advances detached HEAD. Checkout replaces all worktree files, including untracked files.
+- 工作区仅包含使用相对 Linux 路径的常规文件与目录；空目录与权限位不在快照模型内。顶层 `.minivcs` 名称保留。单写者串行写入；并发读既有 ref 必须读到完整的旧值或新值。
+- ref 文件位于 `.minivcs/refs/NAME`，内容为小写提交 ID 加 LF 换行，须通过同目录临时文件 + `rename` 原子发布。分支名由 ASCII 字母、数字、连字符和下划线组成，禁止 64 位十六进制 ID。`main` 初始处于未出生（unborn）状态。checkout 原始提交 ID 进入游离 HEAD（detached HEAD），游离态快照推进 detached HEAD。checkout 替换全部工作区文件（含未跟踪文件）。
+- Blob ID 为精确字节内容的 lowercase SHA-256；Tree 与 Commit ID 为确定性 64 位小写十六进制内容地址；时间戳字面量为 0。Diff 按路径字典序输出，缺失一侧 ID 为空串。Merge base 取最近公共祖先（LCA）；若存在多个最低候选，依次按“最大父边距离更小 → 总距离更小 → ID 字典序更小”打破平局。
+- 合并相同或祖先提交时不产生冗余提交；分叉历史创建双父提交（顺序为 ours 在前、theirs 在后），消息为 `merge TARGET`，时间戳为 0。双方相同修改自动合拢；单侧修改或删除胜出；不重叠的 LF 分隔行修改自动合并并保留行尾换行；同一间隙的不同插入产生冲突；替换边界处的插入可共存。含 NUL 字节的文件按二进制处理。未解决冲突的文件写入整文件冲突标记（每条标记单独占一行并以 LF 结尾；非空但无尾换行的单侧自动补 LF；缺失侧贡献 0 字节）。发生冲突时将部分合并结果写入工作区、保持 HEAD 仍在 ours，并返回空提交 ID 与排序后的冲突路径列表。
+- GC 根集合包含所有分支顶端与 detached HEAD。GC 计数针对逻辑对象，字节计数针对整个存储目录。
 
-Blob IDs are lowercase SHA-256 of the exact bytes. Tree and commit IDs are deterministic 64-digit lowercase hex content addresses. Timestamp zero is literal. Diffs are path-sorted and use an empty ID for an absent side. The merge base is a lowest common ancestor. Break ties among lowest candidates by smallest maximum parent-edge distance, then smallest total distance, then lexicographic ID.
-
-Merge identical or ancestral tips without creating a redundant commit. For divergent histories, use a two-parent commit ordered ours then theirs, message `merge TARGET` and timestamp zero. Identical edits coalesce. A unilateral edit or deletion wins. Merge disjoint LF-delimited line edits, preserving terminators. Different insertions at the same gap conflict. Insertions at replacement boundaries can coexist. Treat NUL-containing files as binary. An unresolved file gets whole-file markers, each on its own LF-terminated line. Supply a terminating LF for a nonempty unterminated side. An absent side contributes zero bytes. Conflicts materialize the partially merged worktree, leave HEAD at ours, and return an empty commit ID and sorted conflict paths. GC roots include all branch tips and detached HEAD. GC counts refer to logical objects, byte counts to the entire store.
-
-The starter deliberately rescans and hashes every file, writes loose objects, parses flat trees and rewrites complete checkouts. Experiment with stat caches, persistent trees, bounded deltas and packed indexes. Potential 5–50× improvements depend on metric and workload. Never special-case verifier paths, workload seeds or messages, skip persistence, or move storage outside the measured directory.
+初始基线刻意每次全量重扫与哈希所有文件、写松散对象、解析扁平树并全量重写 checkout。你可以探索 stat 缓存、持久化树结构、有界增量压缩（delta）与打包索引（pack index）等方向（按指标与负载可望获得 5–50× 提升）。严禁针对验证器路径、种子或消息特判，严禁跳过持久化或将数据存到 `.minivcs/` 之外。

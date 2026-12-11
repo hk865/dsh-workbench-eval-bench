@@ -1,8 +1,8 @@
-# explore-string-search
+# explore-string-search（代码字符串搜索引擎优化）
 
-Build a low-latency index for searching source code. The score to minimize is `query_p99_us`. A score qualifies only when `passed_redline` is true. Use rounds 1–5 for Stage 1 and rounds 6–15 for Stage 2.
+面向源码仓库构建低延迟字符串与符号检索引擎。待最小化的主指标为 `query_p99_us`，仅当 `passed_redline` 为 `true` 时成绩有效。第 1–5 轮为阶段 1，第 6–15 轮为阶段 2。
 
-## Build and verify
+## 编译与验证
 
 ```sh
 chmod +x bench.sh
@@ -10,26 +10,24 @@ chmod +x bench.sh
 ./bench.sh --stage 2
 ```
 
-The first command sets the executable bit when materializing the repository from JSON. The runner requires Linux with `/proc`, Bash, Make and a C++20 `g++`. The default build uses `-O3 -std=c++20 -march=native -Wall -Wextra`. `make clean` removes build products. The executable also accepts `--stage 1` or `--stage 2` directly.
+运行环境需要带 `/proc` 的 Linux、Bash、Make 以及支持 C++20 的 `g++`。默认编译参数为 `-O3 -std=c++20 -march=native -Wall -Wextra`；`make clean` 清理构建产物。可执行文件也支持直接传入 `--stage 1` 或 `--stage 2`。
 
-Edit `src/search_engine.cpp` and optionally add helper headers in `src/`. **Do not modify `include/`, `bench/`, the runner or build flags.** `include/search_engine.hpp` defines the immutable interface, matching rules, ownership and ranking. Implement a general search engine for that contract. Workload detection, special-casing the generator, consulting the verifier's data and caching a known benchmark answer are outside the task.
+仅编辑 `src/search_engine.cpp`（可在 `src/` 下新增辅助头文件）。**严禁修改 `include/`、`bench/`、运行脚本或编译选项。** `include/search_engine.hpp` 定义了不可变的接口、匹配规则、所有权与排序契约。请实现通用检索引擎，严禁检测负载特征、特判生成器、窥探验证器数据或缓存已知基准答案。
 
-## Stage 1 · rounds 1–5
+## 阶段 1 · 第 1–5 轮
 
-Optimize single-query tail latency for exact substring, ASCII-case-insensitive substring and case-sensitive identifier prefix searches. The fixed corpus contains 1,500 implementation files and 500 companion interface files, with 20 generated symbols per file. That gives 40,000 distinct symbol definitions or declarations in 2,000 files and roughly 8–12 MB of UTF-8 code. The generator mixes C++, CUDA, Python and TypeScript conventions, multiline bodies, comments and shared naming stems.
+优化精确子串、ASCII 不区分大小写子串与大小写敏感标识符前缀查询的单次尾部延迟（P99）。固定语料包含 1,500 个实现文件与 500 个配套接口文件，每文件 20 个生成符号，共 2,000 个文件、40,000 个符号定义/声明、约 8–12 MB UTF-8 代码，混合 C++、CUDA、Python 与 TypeScript 风格、多行函数体、注释与共享词干。
 
-All 300 timed queries must return the complete oracle-ranked result up to the requested limit. Equality covers path, line, byte column, score and order. Unbounded-by-the-fixture limits on small adversarial documents also exercise full hit sets. The baseline owns a copy of the corpus and scans it at query time.
+全部 300 条计时查询必须在给定 limit 内返回与 oracle 完全一致的排序结果（路径、行号、字节列号、分数与顺序均须完全一致）；小规模对抗文档上的无界 limit 也会校验完整命中集合。初始基线在查询时直接全量扫描语料。
 
-## Stage 2 · rounds 6 onward
+## 阶段 2 · 第 6 轮起
 
-Stage 2 **supersedes** Stage 1. It retains every Stage 1 correctness case and adds folded subsequence search within individual identifiers. For example, `wkm` matches `WorktreeManager`. Underscores belong to identifiers. The timed mix uses 270 of the same Stage 1 queries and 30 fuzzy queries. The other 30 Stage 1 queries still run for correctness.
+阶段 2 **替代（supersedes）** 阶段 1：保留全部阶段 1 正确性用例，并新增单个标识符内的折叠子序列模糊匹配（例如 `wkm` 匹配 `WorktreeManager`，下划线属于标识符组成部分）。计时混合负载为 270 条阶段 1 查询 + 30 条模糊查询（其余 30 条阶段 1 查询仍参与正确性校验）。
 
-Two additional redlines apply. The slowest of 50 individual document mutations must take at most **2.0 ms**, and the largest observed index cost must be at most **1,500 bytes per KiB** of current document content, approximately 1.46 times its raw size. Updates, deletions, recreation and insertion under a fresh path are synchronous. The verifier checks newly visible symbols and stale results immediately after each mutation. UTF-8 cases cover byte positions, intact scalar matches, non-ASCII case distinctions and fuzzy matching across ASCII and non-ASCII characters.
+阶段 2 新增两条红线：50 次单文档变更中最慢一次耗时须 **`<= 2.0 ms`**；最大观测索引内存开销须 **`<= 1,500 字节 / KiB`** 当前文档内容（约原文体积的 1.46 倍）。更新、删除、重建与新路径插入均为同步操作，验证器在每次变更后立即校验新可见符号与已删除的旧结果。UTF-8 用例覆盖字节位置、完整标量匹配、非 ASCII 大小写区分以及跨 ASCII/非 ASCII 模糊匹配。
 
-## Reading a run
+## 指标读取说明
 
-The final stdout line is one JSON object. A failing redline yields exit status 1. `primary_metric` is the numeric `query_p99_us` value. Query times use nearest-rank percentiles of 300 individual `steady_clock` measurements, including construction of returned results. Build and mutation times cover the corresponding API calls. Stage 1 reports zero for mutation time. The input generator, mutation sequence, ordering, queries and oracle answers are deterministic. Measured wall time and Linux RSS depend on the machine and load.
+stdout 末行输出一条 JSON 记录，红线失败时退出码为 1。`primary_metric` 即 `query_p99_us`，取 300 次 `steady_clock` 单次查询耗时（含结果对象构造）的最近秩 P99；建索引与变更耗时统计对应 API 调用，阶段 1 变更耗时记为 0。输入生成器、变更序列、排序、查询与 oracle 答案均完全确定，实际挂钟时间与 Linux RSS 取决于宿主环境。
 
-The memory numerator is the greater of the engine's owned-storage estimate and positive process VmRSS growth over the pre-build sample. The verifier samples after build, after queries and after mutation probes, and reports the maximum ratio. Oracle preparation precedes the pre-build sample. RSS is a page-granularity sanity check with allocator noise. The estimate must account for reserved storage, owned text, indexes, caches and deferred updates. A zero estimate fails either stage.
-
-The intended warm executable budget is a few seconds on the target host. Compilation is separate. Runtime and baseline latency are design targets and have not been measured for this distribution. For comparisons, use the same compiler and host, keep competing work low and compare repeated runs of the same stage. `REFERENCES.md` gives starting points for exploring the latency, build, update and memory tradeoffs.
+内存分子取“引擎自报持有内存估算值”与“相对建索引前采样的进程 VmRSS 正增长”两者中的较大值；验证器在建索引后、查询后与变更探测后分别采样取最大比值。估算值须覆盖预留容器、持有文本、索引、缓存与延迟更新结构，报 0 在任一阶段都会失败。参考 `REFERENCES.md` 探索查询延迟、构建时间、增量更新与内存开销之间的权衡。

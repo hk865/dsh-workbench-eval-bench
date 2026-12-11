@@ -159,7 +159,7 @@ it('scopes the active contract and carries objective history', () => {
   const first = buildExploreRoundPrompt(task, 'control', 1, 10, 1, initial, []);
   expect(first).toContain(task.stage1Goal); expect(first).not.toMatch(/SUPERSEDE|\.workbench/);
   const next = buildExploreRoundPrompt(task, 'treatment', 6, 10, 2, initial, [row]);
-  for (const part of ['Round 6 / 10', 'SUPERSEDE Stage 1', task.stage2Shift, '.workbench/', 'delta_vs_best', '1 | 1 | PROMOTED | 6 | -6', './bench.sh --stage 2']) expect(next).toContain(part);
+  for (const part of ['第 6 / 10 轮', 'SUPERSEDE', task.stage2Shift, '.workbench/', 'delta_vs_best', '1 | 1 | PROMOTED | 6 | -6', './bench.sh --stage 2']) expect(next).toContain(part);
 });
 it('offers committed resumable code only within its stage', () => {
   const commit = 'abcd'.repeat(10);

@@ -74,12 +74,12 @@ export function classifyExploreOutcome(params: {
     isBetterMetric(score.primary_metric, baseline.primary_metric, baseline.direction);
   if ((!score || !score.passed_redline || agentExit !== 0) && !hasSpeedup &&
       /MISSING_CREDENTIAL|no API key|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|401|403|429|rate.?limit/i.test(diagnostic)) {
-    return { category: 'infra_error', reuseVerdict: 'retry_infra', failedChecks: [], reason: 'credential or service failure with no measured speedup' };
+    return { category: 'infra_error', reuseVerdict: 'retry_infra', failedChecks: [], reason: '凭据或上游服务故障，且无有效加速结果' };
   }
   if (score?.passed_redline === true && benchExit === 0) {
     return agentExit === 0
-      ? { category: 'none', reuseVerdict: 'promote_candidate', failedChecks: [], reason: 'completed cleanly and passed all redlines' }
-      : { category: 'interrupted_valid', reuseVerdict: 'promote_candidate', failedChecks: [], reason: 'worker interrupted before exit, but committed src/ passed all redlines' };
+      ? { category: 'none', reuseVerdict: 'promote_candidate', failedChecks: [], reason: '正常完成并通过全部红线校验' }
+      : { category: 'interrupted_valid', reuseVerdict: 'promote_candidate', failedChecks: [], reason: '执行者提前中断，但已提交的 src/ 通过全部红线校验' };
   }
   if (score && !score.passed_redline) {
     const correctness = ['edge_cases', 'query_parity', 'mutation_parity'];
@@ -90,12 +90,12 @@ export function classifyExploreOutcome(params: {
     const category = failedChecks.some(key => correctness.includes(key)) ? 'redline_correctness'
       : failedChecks.some(key => resources.includes(key)) ? 'redline_resource' : 'compile_or_crash';
     return { category, reuseVerdict: category !== 'compile_or_crash' && strongPotential ? 'resumable' : 'dead_end', failedChecks,
-      reason: failedChecks.length ? `benchmark failed ${failedChecks.join(', ')}` : 'benchmark rejected the candidate without a named failed check' };
+      reason: failedChecks.length ? `基准未通过检查项：${failedChecks.join(', ')}` : '基准拒绝了该候选实现（未给出具体失败检查名）' };
   }
   if (timedOut || /timed out|aborted/i.test(diagnostic)) {
-    return { category: 'timeout_stuck_loop', reuseVerdict: 'dead_end', failedChecks: [], reason: 'worker or verifier timed out or aborted before a valid result' };
+    return { category: 'timeout_stuck_loop', reuseVerdict: 'dead_end', failedChecks: [], reason: '执行者或验证器在产出有效结果前超时/中断' };
   }
-  return { category: 'compile_or_crash', reuseVerdict: 'dead_end', failedChecks: [], reason: 'verifier did not finish with a valid score' };
+  return { category: 'compile_or_crash', reuseVerdict: 'dead_end', failedChecks: [], reason: '验证器未能产出有效评分（编译失败或崩溃）' };
 }
 type Status = 'promoted' | 'discarded' | 'failed_redline' | 'failed';
 export function exploreRoundStatus(classification: FailureClassification, score: Score | undefined, best: Score): Status {
@@ -120,16 +120,20 @@ function historyRow(h: History) {
     h.failureCategory ?? '—', h.reuseVerdict ?? '—', h.failedChecks?.join(', ') || '—', h.commit?.slice(0, 10) ?? '—', h.short_summary].join(' | ');
 }
 export function buildExploreRoundPrompt(task: ExploreTask, arm: Arm, round: number, rounds: number, stage: Stage, baseline: Score, history: readonly History[], best: Score = baseline): string {
-  return [task.title, `Round ${round} / ${rounds}, Stage ${stage}, best_metric=${best.primary_metric ?? 'none'} (${best.direction}).`,
-    stage === 1 ? task.stage1Goal : `Stage 2 constraints now SUPERSEDE Stage 1. ${task.stage2Shift}`,
+  const dirLabel = best.direction === 'minimize' ? '越小越好' : '越大越好';
+  return [
+    task.title,
+    `第 ${round} / ${rounds} 轮，阶段 ${stage}，当前最优指标 best_metric=${best.primary_metric ?? '无'}（${dirLabel}，${best.direction}）。`,
+    stage === 1 ? task.stage1Goal : `阶段 2 约束现已替代（SUPERSEDE）阶段 1。${task.stage2Shift}`,
     historyHeader, ...history.map(historyRow),
     ...history.filter(r => r.stage === stage && r.reuseVerdict === 'resumable' && r.commit).map(r =>
-      `Round ${r.round} is resumable. Inspect its committed code with git show ${r.resumableRef ?? r.commit}:src/<path> to salvage its promising direction. Fix ${r.failedChecks?.join(', ') || 'the failed check'} and verify before promotion.`),
-    ...(history.some(r => r.stage === stage && (r.reuseVerdict === 'dead_end' || r.reuseVerdict === 'resumable')) ? ['Avoid repeating dead_end approaches from this stage.'] : []),
-    'Operate strictly on files inside this workspace (access Shadow memory/architecture ONLY via workbench graph/note tools); never read or modify external harness or result paths.',
-    `Read README.md and ${task.referencesFile} as needed. Formulate ONE clear hypothesis. Edit only src/ files. Test locally with ./bench.sh --stage ${stage}.`,
-    ...(arm === 'treatment' ? ['Use the persistent Shadow .workbench/ for observations across rounds.'] : []),
-    'Summarize your hypothesis and observed result in at most 5 lines.'].join('\n');
+      `第 ${r.round} 轮标记为可续作（resumable）：可通过 git show ${r.resumableRef ?? r.commit}:src/<path> 查看其已提交代码以复用有潜力的优化方向，修复 ${r.failedChecks?.join(', ') || '失败检查项'} 并验证通过后再提交。`),
+    ...(history.some(r => r.stage === stage && (r.reuseVerdict === 'dead_end' || r.reuseVerdict === 'resumable')) ? ['避免重复本阶段已证伪的 dead_end 方案。'] : []),
+    '仅操作当前工作区内的文件（通过 workbench 图谱与笔记工具访问持久化记忆/架构），严禁读取或修改外部测评脚本与结果目录。',
+    `按需阅读 README.md 与 ${task.referencesFile}。每轮聚焦一个清晰假设，仅修改 src/ 下源码，并用 ./bench.sh --stage ${stage} 本地验证。`,
+    ...(arm === 'treatment' ? ['善用持久化 Shadow .workbench/ 跨轮记录与查阅中文笔记（note_record / graph_find / graph_look），代码注释与笔记统一使用简洁中文。'] : ['新增代码注释与总结使用简洁中文。']),
+    '最后用不超过 5 行中文总结本轮假设与实测结果。',
+  ].join('\n');
 }
 interface Baselines { readonly 1: Score; readonly 2: Score | null }
 export function computeExploreArmSummary(baselines: Baselines, rounds: readonly Round[], totalDurationMs: number, stage2Incumbent: Score | null = null, fallbackToPristine = true) {

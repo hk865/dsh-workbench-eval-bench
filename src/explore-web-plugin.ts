@@ -236,15 +236,15 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
       incumbent = stage2Incumbent.passed_redline ? stage2Incumbent : baseline;
     }
     const bestMetric = incumbent.passed_redline ? incumbent.primary_metric : null;
-    const node = { id: nodeId, title: `Round ${r} (Stage ${stage})`, description: stage === 1 ? task.stage1Goal : task.stage2Shift,
+    const node = { id: nodeId, title: `第 ${r} 轮（阶段 ${stage}）`, description: stage === 1 ? task.stage1Goal : task.stage2Shift,
       baseRef: parent, dependsOn: prevNodeId ? [prevNodeId] : [], mergePolicy: 'keep_branch', claimPaths: ['src'], lineRef: branch };
     if (r === 1) {
-      epicId = roles.createEpic({ repoKey: repoRoot, title: '[Explore] ' + task.id, objective: task.stage1Goal,
+      epicId = roles.createEpic({ repoKey: repoRoot, title: `[探索] ${task.title}`, objective: task.stage1Goal,
         nodes: [node], baseCommitOid: baselineCommit, mode: 'execute' }).id;
     } else {
       const epic = roles.getEpic(epicId);
       if (!epic) throw new Error('Exploration epic disappeared: ' + epicId);
-      roles.reviseEpic(epicId, { reason: `Start exploration round ${r} (Stage ${stage})`, nodes: [...epic.nodes, node] });
+      roles.reviseEpic(epicId, { reason: `启动第 ${r} 轮探索（阶段 ${stage}）`, nodes: [...epic.nodes, node] });
     }
     await git(repoRoot, 'switch', '-c', branch, parent);
     const { run } = roles.epics.recordNodeAttemptStart(epicId, nodeId, { sessionId, repoRoot, workspaceRoot: repoRoot,
@@ -301,11 +301,25 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
           const workbenchGraph = ctx.get?.('workbenchGraph');
           if (workbenchGraph) {
             const { anchor, basisPaths } = resolveExploreNoteAnchor(repoRoot, task.editablePaths);
+            const statusLabel: Record<string, string> = {
+              promoted: '已晋级',
+              discarded: '未优于基线',
+              failed_redline: '触发红线失败',
+              failed: '执行失败',
+            };
+            const verdictLabel: Record<string, string> = {
+              promote_candidate: '可晋级',
+              resumable: '可基于该分支续作',
+              dead_end: '死路（避免重复）',
+              retry_infra: '基础设施重试',
+            };
+            const st = statusLabel[status] ?? status;
+            const vd = verdictLabel[reuseVerdict] ?? reuseVerdict;
             await bounded(Promise.resolve(workbenchGraph.recordNote(repoRoot, {
               anchor, kind: status === 'promoted' ? 'decision' : 'pitfall',
-              topic: `Explore Round ${r} (Stage ${stage}): ${status} [${failureCategory}]`,
-              conclusion: `${status} (metric=${metric ?? 'none'}, verdict=${reuseVerdict}): ${reason}`,
-              body: `Candidate ${branch} at ${commit}, based on ${parent}.\n${summary}`,
+              topic: `第 ${r} 轮探索（阶段 ${stage}）：${st}`,
+              conclusion: `${st}（主指标=${metric ?? '无'}，复用判定=${vd}）：${reason}`,
+              body: `候选分支 \`${branch}\`（提交 \`${commit.slice(0, 12)}\`，父提交 \`${parent.slice(0, 12)}\`）。\n${summary}`,
               basisPaths, trustState: 'observed', actorRole: 'scribe', updatedBy: 'scribe',
             })), 5000, 'Scribe note timed out');
           }
