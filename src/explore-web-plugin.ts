@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, sep } from 'node:path';
 import { analyzeTrajectory } from './trajectory-analyzer.js';
 import { redactSecrets } from './route-selector.js';
 import { waitForService } from './web-orchestrator-plugin.js';
@@ -8,6 +8,37 @@ import { buildExploreRoundPrompt, classifyExploreOutcome, computeExploreArmSumma
   type Baselines, type BenchScore, type ExploreTask, type Round, type Stage } from './run-explore.js';
 
 export const name = 'dsh-eval-explore-web-driver';
+
+export function resolveExploreNoteAnchor(repoRoot: string, editablePaths: readonly string[]): { anchor: string; basisPaths: string[] } {
+  function firstFile(relative: string): string | undefined {
+    const path = join(repoRoot, relative);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isFile()) return relative;
+    if (!stat?.isDirectory()) return undefined;
+
+    for (const child of readdirSync(path).sort()) {
+      if (child === '.git') continue;
+      const file = firstFile(relative ? `${relative}/${child}` : child);
+      if (file !== undefined) return file;
+    }
+    return undefined;
+  }
+
+  for (const entry of editablePaths) {
+    if (!entry || isAbsolute(entry)) continue;
+    const parts = entry.split(sep).join('/').split('/').filter(part => part && part !== '.');
+    if (parts.includes('..') || parts.includes('.git')) continue;
+    let parent = repoRoot;
+    const validParents = parts.slice(0, -1).every(part => {
+      parent = join(parent, part);
+      return lstatSync(parent, { throwIfNoEntry: false })?.isDirectory();
+    });
+    if (!validParents) continue;
+    const file = firstFile(parts.join('/'));
+    if (file !== undefined) return { anchor: `file:${file}`, basisPaths: [file] };
+  }
+  return { anchor: 'module:src', basisPaths: [] };
+}
 
 export interface ExploreWebDriverConfig {
   task: ExploreTask;
@@ -268,13 +299,16 @@ async function explore(ctx: any, cfg: ExploreWebDriverConfig, secrets: string[],
       if (failureCategory !== 'infra_error') {
         try {
           const workbenchGraph = ctx.get?.('workbenchGraph');
-          if (workbenchGraph) await bounded(Promise.resolve(workbenchGraph.recordNote(repoRoot, {
-            anchor: 'file:src', kind: status === 'promoted' ? 'decision' : 'pitfall',
-            topic: `Explore Round ${r} (Stage ${stage}): ${status} [${failureCategory}]`,
-            conclusion: `${status} (metric=${metric ?? 'none'}, verdict=${reuseVerdict}): ${reason}`,
-            body: `Candidate ${branch} at ${commit}, based on ${parent}.\n${summary}`,
-            basisPaths: [], trustState: 'observed', actorRole: 'scribe', updatedBy: 'scribe',
-          })), 5000, 'Scribe note timed out');
+          if (workbenchGraph) {
+            const { anchor, basisPaths } = resolveExploreNoteAnchor(repoRoot, task.editablePaths);
+            await bounded(Promise.resolve(workbenchGraph.recordNote(repoRoot, {
+              anchor, kind: status === 'promoted' ? 'decision' : 'pitfall',
+              topic: `Explore Round ${r} (Stage ${stage}): ${status} [${failureCategory}]`,
+              conclusion: `${status} (metric=${metric ?? 'none'}, verdict=${reuseVerdict}): ${reason}`,
+              body: `Candidate ${branch} at ${commit}, based on ${parent}.\n${summary}`,
+              basisPaths, trustState: 'observed', actorRole: 'scribe', updatedBy: 'scribe',
+            })), 5000, 'Scribe note timed out');
+          }
         } catch (error) { log('Scribe note skipped: ' + redactSecrets(String(error), secrets)); }
       }
       log(`${node.title} ${status} metric=${metric ?? 'none'}`);

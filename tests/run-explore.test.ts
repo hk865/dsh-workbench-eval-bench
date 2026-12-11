@@ -168,6 +168,32 @@ it('offers committed resumable code only within its stage', () => {
   for (const part of [commit.slice(0, 10), 'redline_correctness', 'resumable', 'edge_cases', `git show ${commit}:src/`, 'dead_end']) expect(prompt(1)).toContain(part);
   expect(prompt(2)).not.toContain('git show');
 });
+it('anchors an explore note to the first regular file and falls back when empty', async () => {
+  const { resolveExploreNoteAnchor } = await import('../src/explore-web-plugin.js');
+  const { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'explore-note-'));
+  try {
+    const src = join(root, 'src');
+    mkdirSync(src);
+    const fallback = { anchor: 'module:src', basisPaths: [] };
+    expect(resolveExploreNoteAnchor(root, [])).toEqual(fallback);
+    expect(resolveExploreNoteAnchor(root, ['src/'])).toEqual(fallback);
+
+    writeFileSync(join(src, 'z.cpp'), '');
+    mkdirSync(join(src, '.git'));
+    writeFileSync(join(src, '.git', 'config'), '');
+    symlinkSync('z.cpp', join(src, 'a-link'));
+    mkdirSync(join(src, 'nested'));
+    writeFileSync(join(src, 'nested', 'search.cpp'), '');
+    expect(resolveExploreNoteAnchor(root, ['src/'])).toEqual({
+      anchor: 'file:src/nested/search.cpp', basisPaths: ['src/nested/search.cpp'],
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('resolves each registered repository and verifier', () => {
   expect(EXPLORE_TASKS.map(t => t.id).sort()).toEqual(['explore-cuda-operator', 'explore-mini-vcs', 'explore-string-search']);
   for (const task of EXPLORE_TASKS) {
